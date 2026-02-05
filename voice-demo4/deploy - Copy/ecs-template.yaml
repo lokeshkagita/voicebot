@@ -1,0 +1,377 @@
+# ===========================================
+# AWS ECS Deployment with Service Discovery
+# ===========================================
+#
+# Container-to-Container Communication in ECS:
+# 1. AWS Cloud Map (Service Discovery)
+# 2. Same Task (localhost)
+# 3. Application Load Balancer
+#
+# This example uses Cloud Map for service discovery.
+
+# ===========================================
+# Step 1: Create ECS Cluster
+# ===========================================
+
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Voice Agent ECS Cluster with Service Discovery
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+  SecretArn:
+    Type: String
+    Description: ARN of AWS Secrets Manager secret
+
+Resources:
+  # ===========================================
+  # ECS Cluster
+  # ===========================================
+  ECSCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: voice-agent-cluster
+      CapacityProviders:
+        - FARGATE
+        - FARGATE_SPOT
+      DefaultCapacityProviderStrategy:
+        - CapacityProvider: FARGATE
+          Weight: 1
+
+  # ===========================================
+  # Service Discovery Namespace (Cloud Map)
+  # ===========================================
+  ServiceDiscoveryNamespace:
+    Type: AWS::ServiceDiscovery::PrivateDnsNamespace
+    Properties:
+      Name: voice-agent.local
+      Vpc: !Ref VpcId
+      Description: Voice Agent Service Discovery
+
+  # ===========================================
+  # Service Discovery - STT Service
+  # ===========================================
+  STTServiceDiscovery:
+    Type: AWS::ServiceDiscovery::Service
+    Properties:
+      Name: stt
+      NamespaceId: !Ref ServiceDiscoveryNamespace
+      DnsConfig:
+        DnsRecords:
+          - Type: A
+            TTL: 10
+      HealthCheckCustomConfig:
+        FailureThreshold: 1
+
+  # ===========================================
+  # Service Discovery - TTS Service
+  # ===========================================
+  TTSServiceDiscovery:
+    Type: AWS::ServiceDiscovery::Service
+    Properties:
+      Name: tts
+      NamespaceId: !Ref ServiceDiscoveryNamespace
+      DnsConfig:
+        DnsRecords:
+          - Type: A
+            TTL: 10
+      HealthCheckCustomConfig:
+        FailureThreshold: 1
+
+  # ===========================================
+  # Service Discovery - LLM Service
+  # ===========================================
+  LLMServiceDiscovery:
+    Type: AWS::ServiceDiscovery::Service
+    Properties:
+      Name: llm
+      NamespaceId: !Ref ServiceDiscoveryNamespace
+      DnsConfig:
+        DnsRecords:
+          - Type: A
+            TTL: 10
+      HealthCheckCustomConfig:
+        FailureThreshold: 1
+
+  # ===========================================
+  # Task Definition - Gateway
+  # ===========================================
+  GatewayTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: voice-agent-gateway
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: '512'
+      Memory: '1024'
+      ExecutionRoleArn: !GetAtt ECSExecutionRole.Arn
+      TaskRoleArn: !GetAtt ECSTaskRole.Arn
+      ContainerDefinitions:
+        - Name: gateway
+          Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/voice-agent-gateway:latest
+          PortMappings:
+            - ContainerPort: 8000
+          Environment:
+            - Name: ENV
+              Value: production
+            - Name: LOG_LEVEL
+              Value: INFO
+            # Container-to-Container via Service Discovery
+            - Name: STT_URL
+              Value: http://stt.voice-agent.local:8002/stt
+            - Name: TTS_URL
+              Value: http://tts.voice-agent.local:8001/tts_ulaw
+            - Name: LLM_URL
+              Value: http://llm.voice-agent.local:11434/api/generate
+            - Name: LLM_MODEL
+              Value: llama3.1:8b-instruct-q4_K_M  # Quantized = ~4.7GB RAM
+            # AWS Secrets Manager
+            - Name: AWS_SECRET_NAME
+              Value: voice_agent
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+          Secrets:
+            # Alternative: Pull specific secrets directly
+            - Name: TWILIO_ACCOUNT_SID
+              ValueFrom: !Sub ${SecretArn}:twilio.TWILIO_ACCOUNT_SID::
+            - Name: TWILIO_AUTH_TOKEN
+              ValueFrom: !Sub ${SecretArn}:twilio.TWILIO_AUTH_TOKEN::
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: /ecs/voice-agent-gateway
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: ecs
+
+  # ===========================================
+  # Task Definition - STT
+  # ===========================================
+  STTTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: voice-agent-stt
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: '2048'   # 2 vCPU
+      Memory: '12288' # 12 GB for large-v3 Whisper model
+      ContainerDefinitions:
+        - Name: stt
+          Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/voice-agent-stt:latest
+          PortMappings:
+            - ContainerPort: 8002
+          Environment:
+            - Name: WHISPER_SIZE
+              Value: large-v3  # Improved accuracy (WER 5.2%)
+            - Name: WHISPER_DEVICE
+              Value: cpu
+            - Name: MAX_CONCURRENT
+              Value: "1"
+
+  # ===========================================
+  # Task Definition - TTS
+  # ===========================================
+  TTSTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: voice-agent-tts
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: '512'
+      Memory: '1024'
+      ContainerDefinitions:
+        - Name: tts
+          Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/voice-agent-tts:latest
+          PortMappings:
+            - ContainerPort: 8001
+
+  # ===========================================
+  # Task Definition - LLM (GPU required)
+  # ===========================================
+  # Note: For GPU, use EC2 launch type or SageMaker
+  LLMTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: voice-agent-llm
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: '4096'
+      Memory: '16384'
+      ContainerDefinitions:
+        - Name: llm
+          Image: ollama/ollama:latest
+          PortMappings:
+            - ContainerPort: 11434
+
+  # ===========================================
+  # ECS Services
+  # ===========================================
+  GatewayService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: gateway
+      Cluster: !Ref ECSCluster
+      TaskDefinition: !Ref GatewayTaskDefinition
+      DesiredCount: 2
+      LaunchType: FARGATE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: !Ref SubnetIds
+          SecurityGroups:
+            - !Ref ServiceSecurityGroup
+          AssignPublicIp: ENABLED
+
+  STTService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: stt
+      Cluster: !Ref ECSCluster
+      TaskDefinition: !Ref STTTaskDefinition
+      DesiredCount: 5  # Scale based on load
+      LaunchType: FARGATE
+      ServiceRegistries:
+        - RegistryArn: !GetAtt STTServiceDiscovery.Arn
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: !Ref SubnetIds
+          SecurityGroups:
+            - !Ref ServiceSecurityGroup
+
+  TTSService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: tts
+      Cluster: !Ref ECSCluster
+      TaskDefinition: !Ref TTSTaskDefinition
+      DesiredCount: 2
+      LaunchType: FARGATE
+      ServiceRegistries:
+        - RegistryArn: !GetAtt TTSServiceDiscovery.Arn
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: !Ref SubnetIds
+          SecurityGroups:
+            - !Ref ServiceSecurityGroup
+
+  LLMService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: llm
+      Cluster: !Ref ECSCluster
+      TaskDefinition: !Ref LLMTaskDefinition
+      DesiredCount: 3
+      LaunchType: FARGATE
+      ServiceRegistries:
+        - RegistryArn: !GetAtt LLMServiceDiscovery.Arn
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: !Ref SubnetIds
+          SecurityGroups:
+            - !Ref ServiceSecurityGroup
+
+  # ===========================================
+  # Security Group
+  # ===========================================
+  ServiceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Voice Agent Services
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        # Allow internal communication
+        - IpProtocol: tcp
+          FromPort: 8000
+          ToPort: 8002
+          SourceSecurityGroupId: !Ref ServiceSecurityGroup
+        - IpProtocol: tcp
+          FromPort: 11434
+          ToPort: 11434
+          SourceSecurityGroupId: !Ref ServiceSecurityGroup
+
+  # ===========================================
+  # IAM Roles
+  # ===========================================
+  ECSExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: SecretsAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref SecretArn
+
+  ECSTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SecretsAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref SecretArn
+
+  # ===========================================
+  # Auto Scaling
+  # ===========================================
+  STTScalingTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: 50
+      MinCapacity: 2
+      ResourceId: !Sub service/${ECSCluster}/${STTService.Name}
+      RoleARN: !Sub arn:aws:iam::${AWS::AccountId}:role/aws-service-role/ecs.application-autoscaling.amazonaws.com/AWSServiceRoleForApplicationAutoScaling_ECSService
+      ScalableDimension: ecs:service:DesiredCount
+      ServiceNamespace: ecs
+
+  STTScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: STTCPUScaling
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref STTScalingTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageCPUUtilization
+        TargetValue: 70.0
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+Outputs:
+  ClusterName:
+    Value: !Ref ECSCluster
+  ServiceDiscoveryNamespace:
+    Value: voice-agent.local
+  STTEndpoint:
+    Value: http://stt.voice-agent.local:8002
+  TTSEndpoint:
+    Value: http://tts.voice-agent.local:8001
+  LLMEndpoint:
+    Value: http://llm.voice-agent.local:11434

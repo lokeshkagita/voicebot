@@ -1,0 +1,41 @@
+# Voice Agent Gateway Dependencies
+
+# Web Framework
+fastapi>=0.104.0
+uvicorn[standard]>=0.24.0
+websockets>=12.0
+python-multipart>=0.0.6
+
+# HTTP Client
+httpx>=0.25.0
+
+# Validation & Settings
+pydantic>=2.5.0
+pydantic-settings>=2.1.0
+
+# Twilio
+twilio>=8.10.0
+
+# Audio Processing
+numpy>=1.24.0
+
+# Silero VAD (Voice Activity Detection)
+torch>=2.0.0
+torchaudio>=2.0.0
+onnxruntime>=1.15.0
+
+# Fallback VAD (needs gcc to build)
+webrtcvad>=2.0.10
+
+# AWS Integration
+boto3>=1.28.0
+
+# Microsoft SQL Server
+aioodbc>=0.5.0
+pyodbc>=5.0.0
+
+# Monitoring (optional)
+prometheus-client>=0.19.0
+
+# Environment
+python-dotenv>=1.0.0

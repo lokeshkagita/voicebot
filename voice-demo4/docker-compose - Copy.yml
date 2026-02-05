@@ -1,0 +1,183 @@
+version: "3.8"
+
+# ===========================================
+# Voice Agent - Development & Production
+# ===========================================
+# 
+# CONTAINER-TO-CONTAINER COMMUNICATION:
+# =====================================
+# Docker Compose: Uses service names (stt, tts, llm, gateway)
+# ECS: Use Cloud Map service discovery (stt.voice-agent.local)
+# Kubernetes: Use service names (stt-service.default.svc.cluster.local)
+#
+# LOCAL DEVELOPMENT:
+#   docker-compose up mssql
+#   docker-compose up llm
+#   docker-compose up stt
+#   docker-compose up tts
+#   docker-compose up gateway
+
+networks:
+  voice-agent-network:
+    driver: bridge
+
+services:
+  # ===========================================
+  # Microsoft SQL Server
+  # ===========================================
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    container_name: voiceagent-mssql
+    platform: linux/amd64
+    ports:
+      - "1433:1433"
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "${MSSQL_SA_PASSWORD:-DevPassword123!}"
+      MSSQL_PID: "Express"
+    volumes:
+      - mssql_data:/var/opt/mssql
+    networks:
+      - voice-agent-network
+
+  # ===========================================
+  # LLM - Ollama (CPU mode for Mac)
+  # ===========================================
+  llm:
+    image: ollama/ollama:latest
+    container_name: voiceagent-llm
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    networks:
+      - voice-agent-network
+
+  # ===========================================
+  # STT - Whisper Speech-to-Text
+  # ===========================================
+  # LATENCY vs ACCURACY tradeoff:
+  #   Model      | CPU Latency | GPU Latency | WER (accuracy)
+  #   -----------|-------------|-------------|---------------
+  #   tiny       | ~300-500ms  | ~100-200ms  | ~10% (lowest)
+  #   base       | ~500-800ms  | ~150-300ms  | ~7%
+  #   small      | ~1-2s       | ~200-400ms  | ~6%
+  #   medium     | ~2-4s       | ~400-600ms  | ~5.5%
+  #   large-v3   | ~4-6s       | ~600-900ms  | ~5.2% (best)
+  #
+  # PRODUCTION RECOMMENDATION:
+  #   - With GPU (g4dn/g5 instance): Use 'small' on 'cuda' (~300ms, good accuracy)
+  #   - Without GPU: Use 'base' on 'cpu' (~600ms, acceptable accuracy)
+  #   - For best latency: Use external service (Deepgram: ~200ms streaming)
+  stt:
+    build:
+      context: ./services/stt
+      dockerfile: Dockerfile
+    container_name: voiceagent-stt
+    platform: linux/amd64
+    ports:
+      - "8002:8002"
+    environment:
+      # PRODUCTION CONFIG:
+      # Set WHISPER_SIZE=small and WHISPER_DEVICE=cuda on GPU instances
+      # Fallback to 'base' on 'cpu' for non-GPU instances
+      WHISPER_SIZE: "${WHISPER_SIZE:-small}"
+      WHISPER_DEVICE: "${WHISPER_DEVICE:-cuda}"  # Use 'cuda' on AWS GPU instances
+      MAX_CONCURRENT: "4"
+      TIMEOUT_SEC: "10"
+    # Uncomment for GPU support on AWS ECS/EKS:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+    networks:
+      - voice-agent-network
+
+  # ===========================================
+  # TTS - Piper Text-to-Speech
+  # ===========================================
+  tts:
+    build:
+      context: ./services/tts
+      dockerfile: Dockerfile
+    container_name: voiceagent-tts
+    platform: linux/amd64
+    ports:
+      - "8001:8001"
+    networks:
+      - voice-agent-network
+
+  # ===========================================
+  # Gateway - Voice Agent Application
+  # ===========================================
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: voiceagent-gateway
+    platform: linux/amd64
+    ports:
+      - "8000:8000"
+    depends_on:
+      - stt
+      - tts
+      - llm
+    environment:
+      ENV: "development"
+      DEBUG: "true"
+      LOG_LEVEL: "DEBUG"
+      LOG_FORMAT: "text"
+      
+      # =============================================
+      # Container-to-Container Communication
+      # =============================================
+      # For Docker Compose: Use service names
+      LLM_URL: "http://llm:11434/api/generate"
+      STT_URL: "http://stt:8002/stt"
+      TTS_URL: "http://tts:8001/tts_ulaw"
+      
+      # For Mac development (host.docker.internal):
+      # LLM_URL: "http://host.docker.internal:11434/api/generate"
+      # STT_URL: "http://host.docker.internal:8002/stt"
+      # TTS_URL: "http://host.docker.internal:8001/tts_ulaw"
+      
+      # LLM Configuration
+      # Q4_K_M quantization balances speed and quality
+      # For faster inference, consider Q4_0 or Q5_K_S
+      LLM_MODEL: "${LLM_MODEL:-llama3.1:8b-instruct-q4_K_M}"
+      LLM_TIMEOUT_SEC: "30"   # Reduced from 60s
+      STT_TIMEOUT_SEC: "15"   # Reduced from 30s (should be <5s with optimizations)
+      TTS_TIMEOUT_SEC: "10"   # Reduced from 15s
+      
+      # Database (use service name in Docker Compose)
+      MSSQL_URL: "${MSSQL_URL:-mssql://sa:DevPassword123!@mssql:1433/voiceagent}"
+      
+      # =============================================
+      # AWS Secrets Manager (Production)
+      # =============================================
+      # Uncomment for production - fetches secrets from AWS
+      # AWS_SECRET_NAME: "voice_agent"
+      # AWS_REGION: "us-east-1"
+      
+      # =============================================
+      # Twilio (from env or AWS Secrets)
+      # =============================================
+      TWILIO_ACCOUNT_SID: "${TWILIO_ACCOUNT_SID}"
+      TWILIO_AUTH_TOKEN: "${TWILIO_AUTH_TOKEN}"
+      TWILIO_FROM_NUMBER: "${TWILIO_FROM_NUMBER}"
+      TRANSFER_NUMBER: "${TRANSFER_NUMBER}"
+      
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-http://localhost:8000}"
+      PUBLIC_WSS_URL: "${PUBLIC_WSS_URL:-ws://localhost:8000/ws/twilio}"
+      
+      AGENT_NAME: "Sarah"
+      COMPANY_NAME: "Endeavor"
+    networks:
+      - voice-agent-network
+
+volumes:
+  mssql_data:
+  ollama_data:
